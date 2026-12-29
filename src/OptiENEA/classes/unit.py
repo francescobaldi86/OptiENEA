@@ -300,36 +300,74 @@ class StorageUnit(Utility):
         self.daily_storage_loss_perc = self.info['Daily storage loss']
 
     @staticmethod
-    def create_auxiliary_unit_info(storage_unit_name, storage_unit_info, aux_type: str) -> dict:
-        # Creates the dictionary containing the unit info for the storage charging unit
-        aux_unit_info = storage_unit_info[f'{aux_type} unit info']
+    def resolve_auxiliary_units(units: dict) -> dict:
+        """Resolve top-level references before expanding the nested definitions."""
+        resolved = units.copy()
+        standalone = set()
+        for name, info in units.items():
+            if info['Type'] not in ('ChargingUnit', 'DischargingUnit'):
+                continue
+            storage_name = info.get('Storage unit')
+            storage = units.get(storage_name)
+            if not storage or storage['Type'] != 'StorageUnit':
+                raise ValueError(f'{name}: expected Storage unit to reference a StorageUnit, got {storage_name!r}')
+            direction = info['Type'].removesuffix('Unit')
+            standalone.add((storage_name, direction))
+            resolved[name] = StorageUnit.create_auxiliary_unit_info(
+                storage_name, storage, direction, info | {'Name': name})
+
+        for name, storage in units.items():
+            if storage['Type'] != 'StorageUnit':
+                continue
+            for direction in ('Charging', 'Discharging'):
+                if storage.get(f'{direction} unit info') is None:
+                    if (name, direction) not in standalone:
+                        raise ValueError(f'{name}: missing {direction} unit info or a separate {direction}Unit')
+                    continue
+                auxiliary = StorageUnit.create_auxiliary_unit_info(name, storage, direction)
+                if auxiliary['Name'] in resolved:
+                    raise ValueError(f"Duplicate unit name: {auxiliary['Name']}")
+                resolved[auxiliary['Name']] = auxiliary
+        return resolved
+
+    @staticmethod
+    def create_auxiliary_unit_info(storage_unit_name, storage_unit_info, aux_type: str, aux_unit_info=None) -> dict:
+        """Apply storage defaults to a nested definition or an independent unit."""
+        if aux_unit_info is None:
+            nested = storage_unit_info[f'{aux_type} unit info']
+            # Keep the original nested format's fields and storage-derived power limits.
+            fields = ('Name', 'Main layer', 'Energy requirement layer', 'Specific CAPEX', 'Lifetime', 'Efficiency')
+            aux_unit_info = {key: nested[key] for key in fields if key in nested}
         stored_energy_layer = StorageUnit.storage_layer_name(storage_unit_info)
-        output = {}
-        output['Name'] = aux_unit_info['Name'] if 'Name' in aux_unit_info.keys() else f'{storage_unit_name}{aux_type.replace("ing","er")}'
-        storage_unit_layers = safe_to_list(storage_unit_info['Layers'])
-        output['Layers'] = [l for l in storage_unit_layers]
-        if stored_energy_layer not in output['Layers']:
-            output['Layers'].append(stored_energy_layer)
-        if 'Energy requirement layer' in aux_unit_info.keys():
-            output['Energy requirement layer'] = aux_unit_info['Energy requirement layer']
-            output['Layers'].append(aux_unit_info['Energy requirement layer'])
-        output['Main layer'] = aux_unit_info['Main layer'] if 'Main layer' in aux_unit_info.keys() else stored_energy_layer
+        output = aux_unit_info.copy()
+        output.setdefault('Name', f'{storage_unit_name}{aux_type.replace("ing","er")}')
+        # Power coefficients are indexed by layer position. Fill in omitted layers in that order.
+        layers = safe_to_list(output.get('Layers', storage_unit_info['Layers']))
+        if not layers:
+            raise ValueError(f"Missing exchange layer for {output['Name']}")
+        expected = [layers[0], stored_energy_layer]
+        requirement = output.get('Energy requirement layer')
+        if requirement:
+            expected.append(requirement)
+        if layers != expected[:len(layers)] or len(set(expected)) != len(expected):
+            raise ValueError(f"Invalid layers for {output['Name']}: expected distinct layers in order {expected}")
+        output['Layers'] = expected
+        output.setdefault('Main layer', stored_energy_layer)
         output['Type'] = f'{aux_type}Unit'
-        output['Specific CAPEX'] = aux_unit_info['Specific CAPEX'] if 'Specific CAPEX' in aux_unit_info.keys() else None
-        output['Lifetime'] = aux_unit_info['Lifetime'] if 'Lifetime' in aux_unit_info.keys() else None
-        output['Efficiency'] = aux_unit_info['Efficiency'] if 'Efficiency' in aux_unit_info.keys() else None
-        match aux_type:
-            case 'Charging':
-                output[f'Max charging power'] = storage_unit_info['Max energy'] * storage_unit_info['C-rate']
-            case 'Discharging':
-                output[f'Max discharging power'] = storage_unit_info['Max energy'] * storage_unit_info['E-rate']
+        output.setdefault('Specific CAPEX', None)
+        output.setdefault('Lifetime', None)
+        output.setdefault('Efficiency', None)
+        power_key = f'Max {aux_type.lower()} power'
+        if output.get(power_key) is None:
+            rate = 'C-rate' if aux_type == 'Charging' else 'E-rate'
+            storage = UNITS_DEFAULT_DATA['StorageUnit'] | {k: v for k, v in storage_unit_info.items() if v is not None}
+            output[power_key] = storage['Max energy'] * storage[rate]
         output['Storage unit'] = storage_unit_name
         return output
 
     @staticmethod
     def storage_layer_name(storage_unit_info):
-        storage_unit_info['Stored energy layer'] = storage_unit_info['Stored energy layer'] if 'Stored energy layer' in storage_unit_info.keys() else None
-        return storage_unit_info['Stored energy layer'] if storage_unit_info['Stored energy layer'] else f'Stored{safe_to_list(storage_unit_info["Layers"])[0]}'
+        return storage_unit_info.get('Stored energy layer') or f'Stored{safe_to_list(storage_unit_info["Layers"])[0]}'
 
 class ChargingUnit(Utility):
     efficiency: float 
@@ -345,7 +383,8 @@ class ChargingUnit(Utility):
         self.max_charging_power = self.info['Max charging power']
         self.efficiency = self.info['Efficiency']
         if info['Energy requirement layer']:
-            self.layers.append(info['Energy requirement layer'])
+            if info['Energy requirement layer'] not in self.layers:
+                self.layers.append(info['Energy requirement layer'])
             self.max_installed_power = {
                 self.layers[0]: -self.max_charging_power,
                 self.layers[1]: self.max_charging_power,
@@ -369,7 +408,8 @@ class DischargingUnit(Utility):
         self.max_discharging_power = self.info['Max discharging power']
         self.efficiency = self.info['Efficiency']
         if info['Energy requirement layer']:
-            self.layers.append(info['Energy requirement layer'])
+            if info['Energy requirement layer'] not in self.layers:
+                self.layers.append(info['Energy requirement layer'])
             self.max_installed_power = {
                 self.layers[0]: self.max_discharging_power,
                 self.layers[1]: -self.max_discharging_power,

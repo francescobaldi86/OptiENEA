@@ -237,17 +237,8 @@ class Problem:
             Processes the problem data read by read_problem_data (which is basically a multi-level dictionary)
             Units and general are read separately
             """            
-            # Processing units data
-            # first we parse Storage Units, so to add the corresponding charging and discharging units to the list
-            auxiliary_units = {}
-            for unit_name, unit_info in self.raw_unit_data.items():
-                  if unit_info['Type'] == 'StorageUnit':
-                        charging_unit_info = StorageUnit.create_auxiliary_unit_info(unit_name, unit_info, 'Charging')
-                        discharging_unit_info = StorageUnit.create_auxiliary_unit_info(unit_name, unit_info, 'Discharging')
-                        auxiliary_units.update({charging_unit_info['Name']: charging_unit_info})
-                        auxiliary_units.update({discharging_unit_info['Name']: discharging_unit_info})
-            self.raw_unit_data.update(auxiliary_units)
-            for unit_name, unit_info in self.raw_unit_data.items():
+            units = StorageUnit.resolve_auxiliary_units(self.raw_unit_data)
+            for unit_name, unit_info in units.items():
                   new_unit = self.load_unit(unit_name, unit_info)  # Create the new unit
                   self.units[unit_name] = new_unit
                   self.layers = self.layers.union(new_unit.parse_layers())
@@ -289,7 +280,7 @@ class Problem:
                   self.sets['mainLayerOfUnit'].append(unit.main_layer, unit_name)
                   if isinstance(unit, Process):
                         self.sets['processes'].append(unit_name)
-                  if isinstance(unit, StandardUtility):
+                  if isinstance(unit, (StandardUtility, ChargingUnit, DischargingUnit)):
                         self.sets['standardUtilities'].append(unit_name)
                         if unit.has_minimum_size_if_installed:
                               self.sets['unitsWithMinimumSizeIfInstalled'].append(unit_name)
@@ -301,10 +292,8 @@ class Problem:
                         self.sets['storageUnits'].append(unit_name)
                   if isinstance(unit, ChargingUnit):
                         self.sets['chargingUtilitiesOfStorageUnit'].append(unit_name, unit.storage_unit)
-                        self.sets['standardUtilities'].append(unit_name)
                   if isinstance(unit, DischargingUnit):
                         self.sets['dischargingUtilitiesOfStorageUnit'].append(unit_name, unit.storage_unit)
-                        self.sets['standardUtilities'].append(unit_name)
                   if isinstance(unit, Market):
                         self.sets['markets'].append(unit_name)
 
