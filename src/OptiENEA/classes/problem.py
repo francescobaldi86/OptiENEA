@@ -8,8 +8,11 @@ This file describes the classes of the OptiENEA tool
 
 """
 import os, sys
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from OptiENEA.classes.unit import *
 from OptiENEA.classes.set import Set
 from OptiENEA.classes.variable import Variable
@@ -21,6 +24,25 @@ from OptiENEA.classes.output import OptimizationOutput
 from OptiENEA.classes.typical_periods import *
 from typing import Optional, Sequence, Union
 from OptiENEA.helpers.helpers import validate_project_structure, set_in_path, key_dotted_to_tuple
+
+
+@dataclass
+class TypicalPeriodCheck:
+      """Performance of a typical-period design with dispatch optimized over the original series."""
+
+      solve_result: str
+      typical_objective: float
+      full_objective: float | None
+      typical_seconds: float
+      check_seconds: float
+      output: OptimizationOutput | None
+
+      @property
+      def objective_difference(self) -> float | None:
+            if self.full_objective is not None:
+                  return self.full_objective - self.typical_objective
+            return None
+
 
 class Problem:
       name: str
@@ -73,6 +95,7 @@ class Problem:
             self.raw_unit_data = {}
             self.additional_constraints_data = {}
             self.has_typical_periods = False
+            self.typical_period_check: TypicalPeriodCheck | None = None
             self.use_opex_fix = False
             self.use_opex_variable = False
             self.units_filename = units_filename if units_filename is not None else 'units.yml'
@@ -86,24 +109,82 @@ class Problem:
 
       def run(self):
             """
-            Class method that simply runs the model as a whole. Useful once everything is set up to run things quickly
+            Build and solve the model, then write the requested output.
+
+            Set "Check design: true" under Settings -> Typical periods in general.yml
+            to check the installed capacities on the original hourly series. After a
+            successful first solve, typical_period_check holds the second solve status,
+            elapsed times and, if solved, the full-series output and objective difference
+            (full minus typical). The two runs write separate workbooks.
             """
+            start = perf_counter()
+            self.typical_period_check = None
             validate_project_structure(self.problem_folder, self.units_filename, self.general_filename)
             self.create_folders()  # Creates the project folders
             self.read_problem_data()  # Reads problem general data and data about units
+            options = self.raw_general_data['Settings'].get('Typical periods', {})
+            full = self._full_series_problem() if options.get('Check design') is True else None
+            self._build_model()
+            self.export_ampl_model()
+            self.solve_ampl_problem()
+            if full is not None and self.ampl_problem.solve_result != 'solved':
+                  return
+            self.process_output()
+            if full is not None:
+                  self.typical_period_check = self._check_design(full, perf_counter() - start)
+
+      def _build_model(self, run_name=None):
             self.read_problem_parameters()
             self.generate_typical_periods()  # If needed, generates the data about the typical periods
             self.set_occurrance()
             self.read_units_data()  # Uses the problem data read before and saves them in the appropriate format
             self.parse_sets()
             self.parse_parameters()
-            # self.set_objective_function()  # Reads and sets the objective function
-            self.create_ampl_model()  # Creates the problem mod file
-            self.export_ampl_model()
-            self.solve_ampl_problem()  # Solves the optimization problem
-            # self.read_output()  # Reads the output generated
-            self.process_output()  # Saves the output into useful and readable data structures
-            # self.generate_plots()  # Generates required figures
+            self.create_ampl_model(run_name=run_name)
+
+      def _full_series_problem(self) -> 'Problem':
+            # Take the inputs before read_units_data adds defaults and storage auxiliaries.
+            full = Problem(self.name, problem_folder=self.problem_folder, temp_folder=self.temp_folder,
+                           input_folder=self.input_folder, results_folder=self.results_folder)
+            full.raw_general_data = deepcopy(self.raw_general_data)
+            full.raw_unit_data = deepcopy(self.raw_unit_data)
+            full.additional_constraints_data = deepcopy(self.additional_constraints_data)
+            full.raw_timeseries_data = self.raw_timeseries_data.reset_index(drop=True)
+            del full.raw_general_data['Settings']['Typical periods']
+            parameters = full.raw_general_data['Standard parameters']
+            if parameters['Time step duration'] != 1:
+                  raise ValueError('Checking a typical-period design requires hourly time steps')
+            parameters['NT'] = len(full.raw_timeseries_data)
+            parameters['Occurrance'] = 1
+            return full
+
+      def _check_design(self, full: 'Problem', typical_seconds: float) -> TypicalPeriodCheck:
+            start = perf_counter()
+            full._build_model(run_name=self.run_name + ' full series')
+            # Keep investment decisions, leaving dispatch and storage levels free to change.
+            for name, present in (('size', self.ampl_problem.has_capex),
+                                  ('ips', self.ampl_problem.has_units_with_minimum_size_if_installed)):
+                  if present:
+                        target = full.ampl_problem.get_variable(name)
+                        for index, instance in self.ampl_problem.get_variable(name).instances():
+                              target[index].fix(instance.value())
+            full.export_ampl_model()
+            full.solve_ampl_problem()
+            result = full.ampl_problem.solve_result
+            objective = None
+            if result == 'solved':
+                  objective = full.ampl_problem.get_current_objective().value()
+                  full.process_output()
+            else:
+                  full.ampl_problem.close()
+            return TypicalPeriodCheck(
+                  solve_result=result,
+                  typical_objective=self.ampl_problem.get_current_objective().value(),
+                  full_objective=objective,
+                  typical_seconds=typical_seconds,
+                  check_seconds=perf_counter() - start,
+                  output=full.output if result == 'solved' else None,
+            )
 
       def create_folders(self):
             """
